@@ -10,10 +10,13 @@ jobs:
   ff-merge:
     runs-on: intempt-ubuntu-github-runner
     steps:
-      - uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
-          app-id: ${{ vars.FF_BOT_APP_ID }}
+          # app-id is deprecated. vars resolve in the calling repo, so fall
+          # back to the App ID where FF_BOT_CLIENT_ID is not visible: GitHub
+          # accepts either as the JWT issuer.
+          client-id: ${{ vars.FF_BOT_CLIENT_ID || vars.FF_BOT_APP_ID }}
           private-key: ${{ secrets.FF_BOT_PRIVATE_KEY }}
 
       - name: Verify the promotion
@@ -49,7 +52,7 @@ jobs:
 
           echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
