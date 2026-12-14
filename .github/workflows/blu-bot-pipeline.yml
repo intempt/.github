@@ -10,7 +10,7 @@ jobs:
   pipeline:
     runs-on: intempt-ubuntu-github-runner
     steps:
-      - uses: actions/create-github-app-token@v1
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           app-id: ${{ vars.BLU_BOT_APP_ID }}
@@ -25,6 +25,8 @@ jobs:
           ACTOR: ${{ github.event.sender.login }}
           RUN_ID: ${{ github.run_id }}
           DEFAULT_TOKEN: ${{ github.token }}
+          # vars resolve in the calling repo. Set to 'true' only in a repo that has no CI at all.
+          ALLOW_NO_CI: ${{ vars.ALLOW_NO_CI }}
         run: |
           set -euo pipefail
 
@@ -35,49 +37,95 @@ jobs:
             exit 1
           }
 
-          # Green = every check-run and commit status on the PR head is complete and
-          # passed, EXCLUDING this very run (its own check is in_progress until we
-          # finish) and the ff-merge promotion workflow.
           # Green = every check-run, commit status AND Actions workflow run on the PR head is
-          # complete and passed, EXCLUDING this run and the bot/promotion workflows. We also wait for
+          # complete and passed, EXCLUDING this run and our own bot workflows. We also wait for
           # CI to actually APPEAR: a just-pushed build sits queued/in_progress as a workflow run for
           # up to a minute before it registers as a check-run, so check-runs alone read as "nothing
           # pending" = green and blu-bot merged before CI even started. The workflow-run poll plus the
-          # "seen" gate close that race; the grace below still lets a repo with genuinely no CI pass.
+          # "seen" gate close that race. A repo with genuinely no CI passes only when its repo
+          # variable ALLOW_NO_CI is 'true'; otherwise no CI fails closed.
+          #
+          # Bot workflows are excluded by exact path AND trigger, never by name: a contributor can
+          # name a job or workflow anything, but pull_request_target and staging-push runs always
+          # use the workflow file from the protected base branch. Actions check-runs are excluded
+          # only when they belong to an excluded workflow run. Statuses are never excluded.
+          #
+          # On success VERIFIED_SHA holds the exact head commit CI passed on. Callers must approve
+          # and merge that sha only.
+          VERIFIED_SHA=""
+          BOT_PRT_PATHS='^[.]github/workflows/(ff-merge|ff-merge-caller|blu-bot-pipeline-caller)[.]ya?ml$'
+          BOT_PUSH_PATHS='^[.]github/workflows/auto-?pr[.]ya?ml$'
+          # set -e does not apply inside a function called from a || list, so every API read and
+          # every count is checked by hand: an unreadable CI state is never read as "no CI".
           wait_ci_green() {
-            local pr="$1" sha tries=0 runs bad pending sjson sbad spending
-            local wruns wactive wfailed wtotal seen=0
-            local xchk="ff-merge|create.?pr|autopr|blu-bot"
-            local xflow="ff-merge|create.?pr|auto.?pr|blu-bot|merge staging"
-            sha=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+            local pr="$1" sha tries=0 apierr=0 runs bad pending sjson sbad spending
+            local wruns xids wactive wfailed wtotal seen=0 n
+            VERIFIED_SHA=""
+            sha=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha) || return 4
+            [ -n "$sha" ] || return 4
             while [ "$tries" -lt 270 ]; do
-              runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" 2>/dev/null || echo '{"check_runs":[]}')
-              bad=$(echo "$runs" | jq --arg rid "$RUN_ID" --arg x "$xchk" '[.check_runs[] | select(((.details_url // "")|test("/runs/"+$rid+"/"))|not) | select((.name|ascii_downcase|test($x))|not) | select(.status=="completed" and (((.conclusion//"")|ascii_downcase) as $c | ($c=="success" or $c=="neutral" or $c=="skipped")|not))] | length')
-              pending=$(echo "$runs" | jq --arg rid "$RUN_ID" --arg x "$xchk" '[.check_runs[] | select(((.details_url // "")|test("/runs/"+$rid+"/"))|not) | select((.name|ascii_downcase|test($x))|not) | select(.status!="completed")] | length')
-              sjson=$(gh api "repos/$REPO/commits/$sha/status" 2>/dev/null || echo '{"statuses":[]}')
-              sbad=$(echo "$sjson" | jq '[.statuses[] | select((.context|ascii_downcase|test("blu-bot|ff-merge|create.?pr|autopr"))|not) | select(.state=="failure" or .state=="error")] | length')
-              spending=$(echo "$sjson" | jq '[.statuses[] | select((.context|ascii_downcase|test("blu-bot|ff-merge|create.?pr|autopr"))|not) | select(.state=="pending")] | length')
-              wruns=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null || echo '{"workflow_runs":[]}')
-              wactive=$(echo "$wruns" | jq --arg rid "$RUN_ID" --arg x "$xflow" '[.workflow_runs[] | select((.id|tostring) != $rid) | select(((.name//"")|ascii_downcase|test($x))|not) | select(.status!="completed")] | length')
-              wfailed=$(echo "$wruns" | jq --arg rid "$RUN_ID" --arg x "$xflow" '[.workflow_runs[] | select((.id|tostring) != $rid) | select(((.name//"")|ascii_downcase|test($x))|not) | select(.status=="completed" and (((.conclusion//"")|ascii_downcase) as $c | ($c=="success" or $c=="neutral" or $c=="skipped")|not))] | length')
-              wtotal=$(echo "$wruns" | jq --arg rid "$RUN_ID" --arg x "$xflow" '[.workflow_runs[] | select((.id|tostring) != $rid) | select(((.name//"")|ascii_downcase|test($x))|not)] | length')
+              if wruns=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null) \
+                && runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" 2>/dev/null) \
+                && sjson=$(gh api "repos/$REPO/commits/$sha/status" 2>/dev/null) \
+                && xids=$(echo "$wruns" | jq -ce --arg rid "$RUN_ID" --arg prt "$BOT_PRT_PATHS" --arg push "$BOT_PUSH_PATHS" '[.workflow_runs[] | select((.id|tostring) == $rid or (.event == "pull_request_target" and ((.path // "")|test($prt))) or (.event == "push" and .head_branch == "staging" and ((.path // "")|test($push)))) | .id|tostring]') \
+                && bad=$(echo "$runs" | jq --argjson x "$xids" '[.check_runs[] | select((([(.details_url // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id][0]) // "") as $r | ($x | any(.[]; . == $r)) | not) | select(.status=="completed" and (((.conclusion//"")|ascii_downcase) as $c | ($c=="success" or $c=="neutral" or $c=="skipped")|not))] | length') \
+                && pending=$(echo "$runs" | jq --argjson x "$xids" '[.check_runs[] | select((([(.details_url // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id][0]) // "") as $r | ($x | any(.[]; . == $r)) | not) | select(.status!="completed")] | length') \
+                && sbad=$(echo "$sjson" | jq '[.statuses[] | select(.state=="failure" or .state=="error")] | length') \
+                && spending=$(echo "$sjson" | jq '[.statuses[] | select(.state=="pending")] | length') \
+                && wactive=$(echo "$wruns" | jq --argjson x "$xids" '[.workflow_runs[] | select((.id|tostring) as $i | ($x | any(.[]; . == $i)) | not) | select(.status!="completed")] | length') \
+                && wfailed=$(echo "$wruns" | jq --argjson x "$xids" '[.workflow_runs[] | select((.id|tostring) as $i | ($x | any(.[]; . == $i)) | not) | select(.status=="completed" and (((.conclusion//"")|ascii_downcase) as $c | ($c=="success" or $c=="neutral" or $c=="skipped")|not))] | length') \
+                && wtotal=$(echo "$wruns" | jq --argjson x "$xids" '[.workflow_runs[] | select((.id|tostring) as $i | ($x | any(.[]; . == $i)) | not)] | length'); then
+                apierr=0
+                for n in "$bad" "$pending" "$sbad" "$spending" "$wactive" "$wfailed" "$wtotal"; do
+                  [[ "$n" =~ ^[0-9]+$ ]] || apierr=1
+                done
+              else
+                apierr=1
+              fi
+              if [ "$apierr" -ne 0 ]; then
+                # Transient API errors get a few retries; a missing permission fails closed.
+                if [ "$tries" -ge 3 ] && [ "$seen" -eq 0 ]; then return 4; fi
+                sleep 20; tries=$((tries+1)); continue
+              fi
               # Hard red on any failure.
               if [ "$bad" -gt 0 ] || [ "$sbad" -gt 0 ] || [ "$wfailed" -gt 0 ]; then return 1; fi
               # CI has appeared at all (this iteration or earlier)?
               if [ "$pending" -gt 0 ] || [ "$spending" -gt 0 ] || [ "$wactive" -gt 0 ] || [ "$wtotal" -gt 0 ]; then seen=1; fi
               # Green only when nothing is pending/active AND CI actually ran.
-              if [ "$pending" -eq 0 ] && [ "$spending" -eq 0 ] && [ "$wactive" -eq 0 ] && [ "$seen" -eq 1 ]; then return 0; fi
-              # Grace: no CI has appeared after ~3 min -> repo has none, proceed.
-              if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then return 0; fi
+              if [ "$pending" -eq 0 ] && [ "$spending" -eq 0 ] && [ "$wactive" -eq 0 ] && [ "$seen" -eq 1 ]; then VERIFIED_SHA="$sha"; return 0; fi
+              # No CI has appeared after ~3 min: pass only where the repo opted in to having no CI.
+              if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then
+                if [ "${ALLOW_NO_CI:-}" = true ]; then VERIFIED_SHA="$sha"; return 0; fi
+                return 3
+              fi
               sleep 20; tries=$((tries+1))
             done
             return 2
           }
 
+          # Refuse unless PR $1 still points at the sha CI was verified on.
+          assert_head() {
+            local now
+            now=$(gh api "repos/$REPO/pulls/$1" --jq .head.sha)
+            [ -n "$VERIFIED_SHA" ] && [ "$now" = "$VERIFIED_SHA" ] \
+              || refuse "PR #$1 head moved from verified ${VERIFIED_SHA:-<none>} to $now after CI; re-label to retry"
+          }
+
+          ci_or_refuse() {
+            local rc=0
+            wait_ci_green "$1" || rc=$?
+            case "$rc" in
+              0) ;;
+              3) refuse "no CI ran on PR #$1. If this repo has no CI, an admin sets the repo variable ALLOW_NO_CI=true" ;;
+              4) refuse "cannot read CI state of PR #$1 (blu-bot needs Checks, Actions and Commit statuses read access)" ;;
+              *) refuse "CI is not green on PR #$1" ;;
+            esac
+          }
+
           approve() {
-            local pr="$1" body="$2" sha
-            sha=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
-            gh api -X POST "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$sha" -f body="$body"
+            local pr="$1" body="$2"
+            assert_head "$pr"
+            gh api -X POST "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$VERIFIED_SHA" -f body="$body"
           }
 
           # Only an admin may run blu-bot (robot is waived on this path).
@@ -86,13 +134,16 @@ jobs:
 
           state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
           [ "$state" = open ] || refuse "PR #$PR is not open"
+          # Fork heads can be pushed by people outside the org at any time: never auto-merge them.
+          headrepo=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.repo.full_name // ""')
+          [ "$headrepo" = "$REPO" ] || refuse "head must be a branch of $REPO, not a fork (${headrepo:-deleted})"
 
           PROV="Admin-path approval by blu-bot. Robot review waived by admin @$ACTOR."
 
           if [ "$BASE" = main ] || [ "$BASE" = master ]; then
             # Admin labelled a staging -> main promotion PR directly: approve + hand to FF_BOT.
             [ "$(gh api "repos/$REPO/pulls/$PR" --jq .head.ref)" = staging ] || refuse "only staging can be promoted to $BASE"
-            wait_ci_green "$PR" || refuse "CI is not green on promotion PR #$PR"
+            ci_or_refuse "$PR"
             approve "$PR" "$PROV Promoting staging -> $BASE."
             gh pr edit "$PR" -R "$REPO" --add-label ff-merge
             echo "blu-bot approved promotion PR #$PR and labelled ff-merge; FF_BOT will fast-forward $BASE."
@@ -102,10 +153,11 @@ jobs:
           [ "$BASE" = staging ] || refuse "blu-bot runs on a feature->staging PR or a staging->main PR (base was $BASE)"
 
           # Feature -> staging: wait for CI, approve, merge.
-          wait_ci_green "$PR" || refuse "CI is not green on PR #$PR"
+          ci_or_refuse "$PR"
           approve "$PR" "$PROV Merging to staging."
-          merge_sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
-          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$merge_sha" \
+          # sha pins the merge to the verified commit: GitHub rejects it if the head moved since.
+          assert_head "$PR"
+          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$VERIFIED_SHA" \
             || refuse "could not merge PR #$PR to staging (not mergeable)"
 
           # Wait for auto-pr's staging -> production PR. It must be authored by github-actions,
@@ -132,7 +184,7 @@ jobs:
           fi
           [ -n "$promo" ] || refuse "merged to staging, but could not obtain a github-actions staging -> $prodbase PR"
 
-          wait_ci_green "$promo" || refuse "merged to staging, but CI is not green on promotion PR #$promo"
+          ci_or_refuse "$promo"
           approve "$promo" "$PROV Promoting staging -> main."
           gh pr edit "$promo" -R "$REPO" --add-label ff-merge
 

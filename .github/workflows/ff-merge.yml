@@ -27,6 +27,9 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.ref }}
           ACTOR: ${{ github.event.sender.login }}
+          RUN_ID: ${{ github.run_id }}
+          # vars resolve in the calling repo. Set to 'true' only in a repo that has no CI at all.
+          ALLOW_NO_CI: ${{ vars.ALLOW_NO_CI }}
         run: |
           set -euo pipefail
           fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
@@ -49,6 +52,46 @@ jobs:
             | group_by(.user.login) | map(last)
             | if any(.state == "CHANGES_REQUESTED") then "changes requested" else "ok" end')
           [ "$verdict" = ok ] || fail "$verdict"
+
+          # CI must be green on the exact sha we push: staging can move after an approval or after
+          # blu-bot's own CI check. Same rule as blu-bot-pipeline.yml: wait for CI to appear and
+          # finish; red, unreadable, or (unless ALLOW_NO_CI) absent CI refuses. Our bot workflows are
+          # excluded by exact path and trigger (base-branch files only), never by name.
+          prt='^[.]github/workflows/(ff-merge|ff-merge-caller|blu-bot-pipeline-caller)[.]ya?ml$'
+          push='^[.]github/workflows/auto-?pr[.]ya?ml$'
+          tries=0; seen=0; ci=""
+          while [ "$tries" -lt 270 ]; do
+            wruns=$(gh api "repos/$REPO/actions/runs?head_sha=$head_sha&per_page=100") \
+              || fail "cannot read workflow runs of $head_sha (ff-merge-bot needs Actions read access)"
+            runs=$(gh api "repos/$REPO/commits/$head_sha/check-runs?per_page=100") \
+              || fail "cannot read check runs of $head_sha (ff-merge-bot needs Checks read access)"
+            sjson=$(gh api "repos/$REPO/commits/$head_sha/status") \
+              || fail "cannot read commit statuses of $head_sha"
+            xids=$(jq -ce --arg rid "$RUN_ID" --arg prt "$prt" --arg push "$push" '[.workflow_runs[] | select((.id|tostring) == $rid or (.event == "pull_request_target" and ((.path // "")|test($prt))) or (.event == "push" and .head_branch == "staging" and ((.path // "")|test($push)))) | .id|tostring]' <<<"$wruns")
+            ci=$(jq -s -c --argjson x "$xids" '
+              def ok: ((. // "") | ascii_downcase) as $v | ($v == "success" or $v == "neutral" or $v == "skipped");
+              .[0] as $w | .[1] as $c | .[2] as $s
+              | ($w.workflow_runs | map(select((.id|tostring) as $i | ($x | any(.[]; . == $i)) | not))) as $wr
+              | ($c.check_runs | map(select((([(.details_url // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id][0]) // "") as $r | ($x | any(.[]; . == $r)) | not))) as $cr
+              | {
+                  red: (($wr | map(select(.status == "completed" and (.conclusion | ok | not))) | length)
+                      + ($cr | map(select(.status == "completed" and (.conclusion | ok | not))) | length)
+                      + ($s.statuses | map(select(.state == "failure" or .state == "error")) | length)),
+                  pending: (($wr | map(select(.status != "completed")) | length)
+                      + ($cr | map(select(.status != "completed")) | length)
+                      + ($s.statuses | map(select(.state == "pending")) | length)),
+                  total: (($wr | length) + ($cr | length) + ($s.statuses | length))
+                }' <(echo "$wruns") <(echo "$runs") <(echo "$sjson"))
+            [ "$(jq .red <<<"$ci")" -eq 0 ] || fail "CI is not green on $head_sha"
+            [ "$(jq .total <<<"$ci")" -gt 0 ] && seen=1
+            if [ "$seen" -eq 1 ] && [ "$(jq .pending <<<"$ci")" -eq 0 ]; then break; fi
+            if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then
+              [ "${ALLOW_NO_CI:-}" = true ] && break
+              fail "no CI ran on $head_sha. If this repo has no CI, an admin sets the repo variable ALLOW_NO_CI=true"
+            fi
+            sleep 20; tries=$((tries+1))
+          done
+          [ "$tries" -lt 270 ] || fail "CI did not finish on $head_sha in time"
 
           echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
 
