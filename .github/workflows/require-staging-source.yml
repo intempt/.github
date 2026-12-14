@@ -5,6 +5,7 @@ on:
 
 jobs:
   check-source:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
     name: Source branch must be staging
     runs-on: intempt-ubuntu-github-runner
     steps:
@@ -12,7 +13,7 @@ jobs:
         env:
           HEAD_REF: ${{ github.head_ref }}
           BASE_REF: ${{ github.base_ref }}
-        run: |
+        run: |-
           if [ "$BASE_REF" = "staging" ]; then
             echo "Base branch is 'staging'. Feature merges into staging are allowed."
             exit 0
