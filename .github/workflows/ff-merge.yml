@@ -27,6 +27,11 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.ref }}
           ACTOR: ${{ github.event.sender.login }}
+          RUN_ID: ${{ github.run_id }}
+          # vars resolve in the calling repo. CI_GATE=enforce refuses when CI cannot be read or did
+          # not run; any other value only warns. ALLOW_NO_CI=true marks a repo that has no CI.
+          CI_GATE: ${{ vars.CI_GATE }}
+          ALLOW_NO_CI: ${{ vars.ALLOW_NO_CI }}
         run: |
           set -euo pipefail
           fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
@@ -43,12 +48,91 @@ jobs:
             [[ "$perm" = admin || "$perm" = write ]] || fail "@$ACTOR needs write access to promote"
           fi
 
-          verdict=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" | jq -rs '
+          check_reviews() {
+            local verdict
+            verdict=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" | jq -rs '
             add
             | map(select(.state == "CHANGES_REQUESTED" or .state == "DISMISSED"))
             | group_by(.user.login) | map(last)
             | if any(.state == "CHANGES_REQUESTED") then "changes requested" else "ok" end')
-          [ "$verdict" = ok ] || fail "$verdict"
+            [ "$verdict" = ok ] || fail "$verdict"
+          }
+          check_reviews
+
+          # CI on the exact commit we push. With CI_GATE=enforce: wait for it, and refuse when it is red,
+          # unreadable, unfinished or (unless ALLOW_NO_CI) absent. Otherwise look once and warn on the PR.
+          # The app token lasts 60 minutes, so waiting stops at 50.
+          DEADLINE=$((SECONDS + 3000))
+
+          # Only push and pull_request runs count. Runs waiting for approval (action_required) and the
+          # staging run that opens the promotion PR do not. Check runs of runs that do not count, and of
+          # this run, are ignored. Check runs from outside Actions and all commit statuses count.
+          AUTOPR_PATHS='^[.]github/workflows/auto-?pr[.]ya?ml$'
+          # Prints {"red":n,"pending":n,"total":n} for commit $1. Fails when CI cannot be read.
+          ci_state() {
+            local w c s
+            w=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$1&per_page=100" 2>/dev/null) || return 1
+            c=$(gh api --paginate "repos/$REPO/commits/$1/check-runs?per_page=100" 2>/dev/null) || return 1
+            s=$(gh api --paginate "repos/$REPO/commits/$1/status?per_page=100" 2>/dev/null) || return 1
+            jq -nce --arg rid "$RUN_ID" --arg autopr "$AUTOPR_PATHS" \
+              --slurpfile w <(printf '%s' "$w") --slurpfile c <(printf '%s' "$c") --slurpfile s <(printf '%s' "$s") '
+              def all_of(pages; key): if (pages | length) == 0 then error("empty reply")
+                else [pages[] | .[key] // error("unexpected reply") | .[]] end;
+              def bad: ((. // "") | ascii_downcase) as $v | ($v != "success" and $v != "neutral" and $v != "skipped");
+              def counts: (.id | tostring) != $rid
+                and (.event == "push" or .event == "pull_request")
+                and .conclusion != "action_required"
+                and ((.event == "push" and .head_branch == "staging" and ((.path // "") | test($autopr))) | not);
+              all_of($w; "workflow_runs") as $all
+              | ([$rid] + [$all[] | select(counts | not) | .id | tostring]) as $skip
+              | [$all[] | select(counts)] as $wr
+              | [all_of($c; "check_runs")[]
+                  | ([(.details_url // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id][0] // "") as $r
+                  | select($skip | any(.[]; . == $r) | not)] as $cr
+              | all_of($s; "statuses") as $st
+              | {
+                  red: ([($wr + $cr)[] | select(.status == "completed" and (.conclusion | bad))] | length)
+                    + ([$st[] | select(.state == "failure" or .state == "error")] | length),
+                  pending: ([($wr + $cr)[] | select(.status != "completed")] | length)
+                    + ([$st[] | select(.state == "pending")] | length),
+                  total: (($wr | length) + ($cr | length) + ($st | length))
+                }'
+          }
+
+          warn() {
+            echo "::warning::CI was not verified on $head_sha: $1"
+            gh pr comment "$PR" -R "$REPO" --body "Warning: CI was not verified on $head_sha ($1). ff-merge is continuing anyway." || true
+          }
+
+          if [ "${CI_GATE:-}" != enforce ]; then
+            if ! state=$(ci_state "$head_sha"); then warn "CI state cannot be read"
+            elif [ "$(jq .red <<<"$state")" -gt 0 ]; then warn "CI is not green"
+            elif [ "$(jq .pending <<<"$state")" -gt 0 ]; then warn "CI is still running"
+            elif [ "$(jq .total <<<"$state")" -eq 0 ] && [ "${ALLOW_NO_CI:-}" != true ]; then warn "no CI ran"
+            fi
+          else
+            seen=0; tries=0; errs=0
+            while :; do
+              [ "$SECONDS" -lt "$DEADLINE" ] || fail "CI did not finish on $head_sha within 50 minutes"
+              if state=$(ci_state "$head_sha"); then
+                errs=0
+                [ "$(jq .red <<<"$state")" -eq 0 ] || fail "CI is not green on $head_sha"
+                [ "$(jq .total <<<"$state")" -eq 0 ] || seen=1
+                if [ "$seen" -eq 1 ] && [ "$(jq .pending <<<"$state")" -eq 0 ]; then break; fi
+                if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then
+                  [ "${ALLOW_NO_CI:-}" = true ] && break
+                  fail "no CI ran on $head_sha. If this repo has no CI, an admin sets the repo variable ALLOW_NO_CI=true"
+                fi
+              else
+                errs=$((errs + 1))
+                if [ "$seen" -eq 0 ] && [ "$errs" -ge 9 ]; then fail "CI state cannot be read on $head_sha"; fi
+              fi
+              sleep 20; tries=$((tries + 1))
+            done
+            # Reviews and the PR can change during the wait.
+            [ "$(gh api "repos/$REPO/pulls/$PR" --jq .state)" = open ] || fail "PR is not open"
+            check_reviews
+          fi
 
           echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
 
