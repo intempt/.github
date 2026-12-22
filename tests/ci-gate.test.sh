@@ -14,6 +14,8 @@ print(next(s["run"] for s in steps if s.get("name") == sys.argv[2]))' "$root/.gi
 }
 extract blu-bot-pipeline.yml "Drive the admin promotion end to end" >"$tmp/blu.sh"
 extract ff-merge.yml "Verify the promotion" >"$tmp/ff.sh"
+# blu-bot promotes in a second step with its own app token.
+extract blu-bot-pipeline.yml "Promote to production" >"$tmp/promote.sh" 2>/dev/null || : >"$tmp/promote.sh"
 
 mkdir "$tmp/bin"
 cat >"$tmp/bin/gh" <<'STUB'
@@ -25,9 +27,12 @@ denied() { echo '{"message":"Resource not accessible by integration"}'; exit 1; 
 case "$args" in
   "api -X POST "*pulls/8/reviews*) echo "$args" >>"$S/writes"
     [ -e "$S/move_after_approve" ] && jq '.head.sha="def"' "$S/pr8" >"$S/pr8.new" && mv "$S/pr8.new" "$S/pr8"; exit 0 ;;
+  "api -X POST "*pulls/7/reviews*) echo "$args" >>"$S/writes"
+    [ -e "$S/slow" ] && { rm -f "$S/n"; cp "$S/pending_runs" "$S/runs"; }; exit 0 ;;
   "api -X "*|"pr comment"*|"pr edit"*|"pr create"*) echo "$args" >>"$S/writes" ;;
   *collaborators*) out '{"permission":"admin"}' ;;
-  *"actions/runs?"*) [ -e "$S/deny" ] && denied; out "$(cat "$S/runs")" ;;
+  *"actions/runs?"*) [ -e "$S/deny" ] && denied
+    sha=${args#*head_sha=}; sha=${sha%%&*}; f="$S/runs_$sha"; [ -e "$f" ] || f="$S/runs"; out "$(cat "$f")" ;;
   */check-runs*) [ -e "$S/deny" ] && denied; out "$(cat "$S/checks")" ;;
   */status*) [ -e "$S/deny" ] && denied; out "$(cat "$S/status")" ;;
   */reviews*) if [ -e "$S/slept" ] && [ -e "$S/late_reviews" ]; then cat "$S/late_reviews"; else echo '[]'; fi ;;
@@ -41,7 +46,13 @@ STUB
 chmod +x "$tmp/bin/gh"
 # sleep only moves the clock, so the 50 minute cap is testable.
 cat >"$tmp/env.sh" <<'ENV'
-sleep() { SECONDS=$((SECONDS + $1)); : >"$S/slept"; }
+sleep() {
+  SECONDS=$((SECONDS + $1)); : >"$S/slept"
+  if [ -e "$S/slow" ]; then
+    echo >>"$S/n"
+    [ "$(wc -l <"$S/n")" -lt 120 ] || cp "$S/green_runs" "$S/runs" # green after 40 minutes
+  fi
+}
 ENV
 
 pr() { # number base head-ref head-repo
@@ -68,9 +79,17 @@ go() { # blu|ff
   [ "$1" = ff ] && n=8 base=main
   : >"$S/out"
   env PATH="$tmp/bin:$PATH" BASH_ENV="$tmp/env.sh" S="$S" REPO=intempt/demo PR=$n BASE=$base ACTOR=admin \
-    RUN_ID=999 DEFAULT_TOKEN=x GITHUB_OUTPUT="$S/out" CI_GATE="${CI_GATE:-}" ALLOW_NO_CI="${ALLOW_NO_CI:-}" \
+    RUN_ID=999 DEFAULT_TOKEN=x GITHUB_OUTPUT="$S/out" RUNNER_TEMP="$S" CI_GATE="${CI_GATE:-}" ALLOW_NO_CI="${ALLOW_NO_CI:-}" \
     bash "$tmp/$1.sh" >"$S/log" 2>&1
   rc=$?
+  local promo
+  promo=$(sed -n 's/^promo=//p' "$S/out")
+  if [ "$1" = blu ] && [ "$rc" -eq 0 ] && [ -n "$promo" ]; then
+    env PATH="$tmp/bin:$PATH" BASH_ENV="$tmp/env.sh" S="$S" RUNNER_TEMP="$S" REPO=intempt/demo PR="$promo" FEATURE_PR=7 \
+      ACTOR=admin RUN_ID=999 CI_GATE="${CI_GATE:-}" ALLOW_NO_CI="${ALLOW_NO_CI:-}" \
+      bash "$tmp/promote.sh" >>"$S/log" 2>&1
+    rc=$?
+  fi
 }
 fails=0
 check() { # description, command...
@@ -81,7 +100,7 @@ passed() { [ "$rc" -eq 0 ]; }
 refused() { [ "$rc" -ne 0 ] && grep -qi -- "$1" "$S/log"; }
 merged() { grep -q 'pulls/7/merge' "$S/writes"; }
 unmerged() { ! merged; }
-warned() { grep -q 'pr comment.*CI was not verified' "$S/writes"; }
+warned() { grep -q 'pr comment.*Check results were not confirmed for' "$S/writes"; }
 quiet() { ! warned; }
 promoted() { grep -q '^sha=abc' "$S/out"; }
 
@@ -155,6 +174,22 @@ check "refuses in warn mode" refused "head commit"; check "nothing merged" unmer
 
 scenario "blu new commit after approval"; : >"$S/move_after_approve"; go blu
 check "refuses" refused "new commits"; check "promotion PR not labelled" bash -c '! grep -q "pr edit 8 " "$0"' "$S/writes"
+
+scenario "blu two slow waits"; CI_GATE=enforce; : >"$S/slow"
+runs "$(run_ push "" x.yml in_progress)" >"$S/pending_runs"; cp "$S/pending_runs" "$S/runs"
+runs "$(run_ push success)" >"$S/green_runs"; go blu
+check "each wait has its own 50 minutes" passed; check "promotion labelled" grep -q 'pr edit 8 ' "$S/writes"
+
+scenario "blu red promotion PR"; pr 8 main staging intempt/demo | jq '.head.sha="bbb"' >"$S/pr8"
+runs "$(run_ push failure)" >"$S/runs_bbb"; go blu
+check "refuses" refused "not green"; check "feature PR was merged" merged
+check "comments on the promotion PR" grep -q 'pr comment 8 .*refused.*admin-release' "$S/writes"
+check "not on the merged PR" bash -c '! grep -q "pr comment 7 .*refused" "$0"' "$S/writes"
+check "removes the label from the merged PR" grep -q 'issues/7/labels/admin-release' "$S/writes"
+
+name="workflow text"
+check "posted text is neutral" bash -c '! grep -rqE "continuing anyway|CI was not verified" "$0"' "$root/.github/workflows"
+check "second step uses a fresh token" grep -q 'GH_TOKEN: ${{ steps.app2.outputs.token }}' "$root/.github/workflows/blu-bot-pipeline.yml"
 
 echo "$fails failed"
 [ "$fails" -eq 0 ]

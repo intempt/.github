@@ -17,6 +17,7 @@ jobs:
           private-key: ${{ secrets.BLU_BOT_PRIVATE_KEY }}
 
       - name: Drive the admin promotion end to end
+        id: drive
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
@@ -42,8 +43,7 @@ jobs:
           # Green = CI ran on the PR head and all of it passed. A just-pushed build can take a while to
           # register, so "nothing there" only counts after about 3 minutes.
           # On success VERIFIED_SHA holds the exact head commit. Approve and merge that commit only.
-          # The app token lasts 60 minutes, so all waiting stops at 50.
-          DEADLINE=$((SECONDS + 3000))
+          # The app token lasts 60 minutes, so a wait stops at 50.
           VERIFIED_SHA=""
           CI_NOTE=""
 
@@ -85,12 +85,12 @@ jobs:
           # 0 green or allowed to have no CI, 1 red, 2 not finished in time, 3 no CI, 4 cannot read CI,
           # 5 cannot read the PR head.
           wait_ci_green() {
-            local sha state seen=0 tries=0 errs=0
+            local sha state seen=0 tries=0 errs=0 deadline=$((SECONDS + 3000))
             VERIFIED_SHA=""
             # set -e does not apply inside a function called from a || list: check every read by hand.
             sha=$(gh api "repos/$REPO/pulls/$1" --jq .head.sha) || return 5
             [[ "$sha" =~ ^[0-9a-f]+$ ]] || return 5
-            while [ "$SECONDS" -lt "$DEADLINE" ]; do
+            while [ "$SECONDS" -lt "$deadline" ]; do
               if state=$(ci_state "$sha"); then
                 errs=0
                 [ "$(jq .red <<<"$state")" -eq 0 ] || return 1
@@ -115,15 +115,15 @@ jobs:
             local now
             now=$(gh api "repos/$REPO/pulls/$1" --jq .head.sha)
             [ -n "$VERIFIED_SHA" ] && [ "$now" = "$VERIFIED_SHA" ] \
-              || refuse "PR #$1 got new commits while CI ran; re-label to retry"
+              || refuse "PR #$1 got new commits while CI ran; add the admin-release label again to retry"
           }
 
           # CI is unknown for PR $1: refuse when enforcing, otherwise say so on the PR and go on.
           unverified() {
             [ "${CI_GATE:-}" != enforce ] || refuse "$2 on PR #$1"
-            echo "::warning::CI was not verified on PR #$1: $2"
-            gh pr comment "$1" -R "$REPO" --body "Warning: CI was not verified on this PR ($2). blu-bot is continuing anyway." || true
-            CI_NOTE=" CI was not verified."
+            echo "::warning::Check results were not confirmed on PR #$1: $2"
+            gh pr comment "$1" -R "$REPO" --body "Check results were not confirmed for this commit ($2)." || true
+            CI_NOTE=" Check results were not confirmed."
           }
 
           ci_or_refuse() {
@@ -133,7 +133,7 @@ jobs:
             case "$rc" in
               0) ;;
               1) refuse "CI is not green on PR #$1" ;;
-              2) refuse "CI did not finish on PR #$1 within 50 minutes; re-label to retry" ;;
+              2) refuse "CI did not finish on PR #$1 within 50 minutes; add the admin-release label again to retry" ;;
               3) unverified "$1" "no CI ran" ;;
               4) unverified "$1" "CI state cannot be read" ;;
               *) refuse "cannot read the head commit of PR #$1" ;;
@@ -152,7 +152,7 @@ jobs:
 
           state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
           [ "$state" = open ] || refuse "PR #$PR is not open"
-          # Fork heads can be pushed by people outside the org at any time: never auto-merge them.
+          # Branches from forks are merged by hand.
           headrepo=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.repo.full_name // ""')
           [ "$headrepo" = "$REPO" ] || refuse "head must be a branch of $REPO, not a fork (${headrepo:-deleted})"
 
@@ -203,10 +203,48 @@ jobs:
           fi
           [ -n "$promo" ] || refuse "merged to staging, but could not obtain a github-actions staging -> $prodbase PR"
 
-          ci_or_refuse "$promo"
-          approve "$promo" "$PROV Promoting staging -> main."
-          assert_head "$promo"
-          gh pr edit "$promo" -R "$REPO" --add-label ff-merge
-
+          # The feature PR is done. The promotion runs in the next step with a fresh app token, so it
+          # gets its own 50 minutes. Hand the functions over.
+          echo "promo=$promo" >>"$GITHUB_OUTPUT"
           gh api -X DELETE "repos/$REPO/issues/$PR/labels/admin-release" >/dev/null 2>&1 || true
-          echo "blu-bot merged PR #$PR to staging and triggered FF of main via promotion PR #$promo."
+          {
+            declare -f ci_state wait_ci_green assert_head unverified ci_or_refuse approve
+            declare -p AUTOPR_PATHS PROV
+          } >"$RUNNER_TEMP/blu-gate.sh"
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.drive.outputs.promo != ''
+        id: app2
+        with:
+          app-id: ${{ vars.BLU_BOT_APP_ID }}
+          private-key: ${{ secrets.BLU_BOT_PRIVATE_KEY }}
+
+      - name: Promote to production
+        if: steps.drive.outputs.promo != ''
+        env:
+          GH_TOKEN: ${{ steps.app2.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.drive.outputs.promo }}
+          FEATURE_PR: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          CI_GATE: ${{ vars.CI_GATE }}
+          ALLOW_NO_CI: ${{ vars.ALLOW_NO_CI }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/blu-gate.sh"
+
+          # Comments go on the promotion PR: that is where the label brings a retry.
+          refuse() {
+            echo "::error::$1"
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/admin-release" >/dev/null 2>&1 || true
+            gh pr comment "$PR" -R "$REPO" --body "blu-bot refused: $1. PR #$FEATURE_PR is merged to staging; add the admin-release label to this PR to retry the promotion." || true
+            exit 1
+          }
+
+          VERIFIED_SHA=""
+          CI_NOTE=""
+          ci_or_refuse "$PR"
+          approve "$PR" "$PROV Promoting staging -> main."
+          assert_head "$PR"
+          gh pr edit "$PR" -R "$REPO" --add-label ff-merge
+          echo "blu-bot merged PR #$FEATURE_PR to staging and triggered FF of main via promotion PR #$PR."

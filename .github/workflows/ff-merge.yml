@@ -100,8 +100,8 @@ jobs:
           }
 
           warn() {
-            echo "::warning::CI was not verified on $head_sha: $1"
-            gh pr comment "$PR" -R "$REPO" --body "Warning: CI was not verified on $head_sha ($1). ff-merge is continuing anyway." || true
+            echo "::warning::Check results were not confirmed on $head_sha: $1"
+            gh pr comment "$PR" -R "$REPO" --body "Check results were not confirmed for $head_sha ($1)." || true
           }
 
           if [ "${CI_GATE:-}" != enforce ]; then
