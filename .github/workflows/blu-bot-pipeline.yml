@@ -44,6 +44,8 @@ jobs:
           # up to a minute before it registers as a check-run, so check-runs alone read as "nothing
           # pending" = green and blu-bot merged before CI even started. The workflow-run poll plus the
           # "seen" gate close that race; the grace below still lets a repo with genuinely no CI pass.
+          # On success VERIFIED_SHA holds the head commit CI passed on. Callers approve and merge that sha only.
+          VERIFIED_SHA=""
           wait_ci_green() {
             local pr="$1" sha tries=0 runs bad pending sjson sbad spending
             local wruns wactive wfailed wtotal seen=0
@@ -66,18 +68,17 @@ jobs:
               # CI has appeared at all (this iteration or earlier)?
               if [ "$pending" -gt 0 ] || [ "$spending" -gt 0 ] || [ "$wactive" -gt 0 ] || [ "$wtotal" -gt 0 ]; then seen=1; fi
               # Green only when nothing is pending/active AND CI actually ran.
-              if [ "$pending" -eq 0 ] && [ "$spending" -eq 0 ] && [ "$wactive" -eq 0 ] && [ "$seen" -eq 1 ]; then return 0; fi
+              if [ "$pending" -eq 0 ] && [ "$spending" -eq 0 ] && [ "$wactive" -eq 0 ] && [ "$seen" -eq 1 ]; then VERIFIED_SHA="$sha"; return 0; fi
               # Grace: no CI has appeared after ~3 min -> repo has none, proceed.
-              if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then return 0; fi
+              if [ "$seen" -eq 0 ] && [ "$tries" -ge 9 ]; then VERIFIED_SHA="$sha"; return 0; fi
               sleep 20; tries=$((tries+1))
             done
             return 2
           }
 
           approve() {
-            local pr="$1" body="$2" sha
-            sha=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
-            gh api -X POST "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$sha" -f body="$body"
+            local pr="$1" body="$2"
+            gh api -X POST "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$VERIFIED_SHA" -f body="$body"
           }
 
           # Only an admin may run blu-bot (robot is waived on this path).
@@ -86,6 +87,8 @@ jobs:
 
           state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
           [ "$state" = open ] || refuse "PR #$PR is not open"
+          headrepo=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.repo.full_name // ""')
+          [ "$headrepo" = "$REPO" ] || refuse "head must be a branch of $REPO"
 
           PROV="Admin-path approval by blu-bot. Robot review waived by admin @$ACTOR."
 
@@ -104,8 +107,7 @@ jobs:
           # Feature -> staging: wait for CI, approve, merge.
           wait_ci_green "$PR" || refuse "CI is not green on PR #$PR"
           approve "$PR" "$PROV Merging to staging."
-          merge_sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
-          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$merge_sha" \
+          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$VERIFIED_SHA" \
             || refuse "could not merge PR #$PR to staging (not mergeable)"
 
           # Wait for auto-pr's staging -> production PR. It must be authored by github-actions,
